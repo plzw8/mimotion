@@ -1,0 +1,12 @@
+[Unit]
+Description=MiMotion (Zepp Life) Daily Step Sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/mimotion
+ExecStart=/home/ubuntu/mimotion/deploy/run_scheduled.sh
+StandardOutput=journal
+StandardError=journal

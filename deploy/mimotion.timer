@@ -1,0 +1,11 @@
+[Unit]
+Description=Run MiMotion daily between 08:00 and 08:30 UTC+8 (00:00-00:30 UTC)
+
+[Timer]
+OnCalendar=*-*-* 00:00:00 UTC
+RandomizedDelaySec=1800
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

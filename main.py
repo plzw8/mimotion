@@ -1,5 +1,8 @@
 # -*- coding: utf8 -*-
 import math
+import logging
+from logging.handlers import RotatingFileHandler
+import sys
 import traceback
 from datetime import datetime
 import pytz
@@ -21,21 +24,66 @@ try:
 except ImportError:
     pass
 
+logger = logging.getLogger("mimotion")
+
+
+class BeijingFormatter(logging.Formatter):
+    """Log formatter using Asia/Shanghai (UTC+8) timestamps."""
+
+    def converter(self, timestamp):
+        tz = pytz.timezone("Asia/Shanghai")
+        return datetime.fromtimestamp(timestamp, tz=tz).timetuple()
+
+
+def setup_logging(log_dir="logs"):
+    """Configure stdout and optional rotating file logging."""
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    logger.propagate = False
+
+    formatter = BeijingFormatter(
+        fmt="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(formatter)
+    logger.addHandler(stream_handler)
+
+    log_dir = (log_dir or "").strip()
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            os.path.join(log_dir, "mimotion.log"),
+            maxBytes=5 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+
+
 # 获取默认值转int
 def get_int_value_default(_config: dict, _key, default):
-    _config.setdefault(_key, default)
-    return int(_config.get(_key))
+    val = _config.get(_key)
+    if val is None or str(val).strip() == "":
+        _config[_key] = default
+        return int(default)
+    return int(val)
 
 
 # 获取当前时间对应的最大和最小步数
 def get_min_max_by_time(hour=None, minute=None):
+    min_step = get_int_value_default(config, 'MIN_STEP', 18000)
+    max_step = get_int_value_default(config, 'MAX_STEP', 25000)
+    use_time_scale = str(config.get("USE_TIME_SCALE", "True")).strip().lower()
+    if use_time_scale in ("false", "0", "no"):
+        return min_step, max_step
     if hour is None:
         hour = time_bj.hour
     if minute is None:
         minute = time_bj.minute
     time_rate = min((hour * 60 + minute) / (22 * 60), 1)
-    min_step = get_int_value_default(config, 'MIN_STEP', 18000)
-    max_step = get_int_value_default(config, 'MAX_STEP', 25000)
     return int(time_rate * min_step), int(time_rate * max_step)
 
 
@@ -209,19 +257,43 @@ def run_single_account(total, idx, user_mi, passwd_mi):
     if idx is not None:
         idx_info = f"[{idx + 1}/{total}]"
     log_str = f"[{format_now()}]\n{idx_info}账号：{desensitize_user_name(user_mi)}\n"
-    try:
-        runner = MiMotionRunner(user_mi, passwd_mi)
-        exec_msg, success = runner.login_and_post_step(min_step, max_step)
-        log_str += runner.log_str
-        log_str += f'{exec_msg}\n'
-        exec_result = {"user": user_mi, "success": success,
-                       "msg": exec_msg}
-    except:
-        log_str += f"执行异常:{traceback.format_exc()}\n"
-        log_str += traceback.format_exc()
-        exec_result = {"user": user_mi, "success": False,
-                       "msg": f"执行异常:{traceback.format_exc()}"}
-    print(log_str)
+    last_msg = "未知错误"
+    exec_result = {"user": user_mi, "success": False, "msg": last_msg}
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            runner = MiMotionRunner(user_mi, passwd_mi)
+            exec_msg, success = runner.login_and_post_step(min_step, max_step)
+            if runner.log_str:
+                log_str += f"[尝试 {attempt}/{max_retries}]\n{runner.log_str}"
+            if success:
+                log_str += f"{exec_msg}\n"
+                exec_result = {"user": user_mi, "success": True, "msg": exec_msg}
+                break
+            if runner.invalid:
+                log_str += f"{exec_msg}\n"
+                exec_result = {"user": user_mi, "success": False, "msg": exec_msg}
+                break
+            last_msg = exec_msg
+            logger.warning(f"{idx_info}账号 {desensitize_user_name(user_mi)} 第 {attempt}/{max_retries} 次尝试失败：{exec_msg}")
+        except Exception:
+            tb = traceback.format_exc()
+            log_str += f"[尝试 {attempt}/{max_retries}] 执行异常:\n{tb}\n"
+            last_msg = f"执行异常:{tb}"
+            logger.warning(f"{idx_info}账号 {desensitize_user_name(user_mi)} 第 {attempt}/{max_retries} 次尝试异常")
+
+        if attempt < max_retries:
+            sleep_sec = retry_delay * attempt
+            logger.info(f"{idx_info}等待 {sleep_sec} 秒后进行第 {attempt + 1}/{max_retries} 次重试...")
+            time.sleep(sleep_sec)
+    else:
+        log_str += f"{last_msg}\n"
+        exec_result = {"user": user_mi, "success": False, "msg": last_msg}
+
+    if exec_result["success"]:
+        logger.info(log_str.rstrip())
+    else:
+        logger.error(log_str.rstrip())
     return exec_result
 
 
@@ -244,23 +316,25 @@ def execute():
                     # 每个账号之间间隔一定时间请求一次，避免接口请求过于频繁导致异常
                     time.sleep(sleep_seconds)
         if encrypt_support:
-            persist_user_tokens()
+            persist_user_tokens(token_data_path)
         success_count = 0
         push_results = []
         for result in exec_results:
             push_results.append(result)
             if result['success'] is True:
                 success_count += 1
-        summary = f"\n执行账号总数{total}，成功：{success_count}，失败：{total - success_count}"
-        print(summary)
-        push_util.push_results(push_results, summary, push_config)
+        summary = f"执行账号总数{total}，成功：{success_count}，失败：{total - success_count}"
+        logger.info(summary)
+        push_util.push_results(push_results, f"\n{summary}", push_config)
+        if success_count < total:
+            logger.error("存在执行失败的账号，退出码设为 1")
+            sys.exit(1)
     else:
-        print(f"账号数长度[{len(user_list)}]和密码数长度[{len(passwd_list)}]不匹配，跳过执行")
-        exit(1)
+        logger.error(f"账号数长度[{len(user_list)}]和密码数长度[{len(passwd_list)}]不匹配，跳过执行")
+        sys.exit(1)
 
 
-def prepare_user_tokens() -> dict:
-    data_path = r"encrypted_tokens.data"
+def prepare_user_tokens(data_path="encrypted_tokens.data") -> dict:
     if os.path.exists(data_path):
         with open(data_path, 'rb') as f:
             data = f.read()
@@ -269,14 +343,16 @@ def prepare_user_tokens() -> dict:
             # 假设原始明文为 UTF-8 编码文本
             return json.loads(decrypted_data.decode('utf-8', errors='strict'))
         except:
-            print("密钥不正确或者加密内容损坏 放弃token")
+            logger.warning("密钥不正确或者加密内容损坏 放弃token")
             return dict()
     else:
         return dict()
 
 
-def persist_user_tokens():
-    data_path = r"encrypted_tokens.data"
+def persist_user_tokens(data_path="encrypted_tokens.data"):
+    parent_dir = os.path.dirname(data_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
     origin_str = json.dumps(user_tokens, ensure_ascii=False)
     cipher_data = encrypt_data(origin_str.encode("utf-8"), aes_key, None)
     with open(data_path, 'wb') as f:
@@ -288,32 +364,26 @@ def persist_user_tokens():
 if __name__ == "__main__":
     # 北京时间
     time_bj = get_beijing_time()
-    encrypt_support = False
-    user_tokens = dict()
-    if os.environ.__contains__("AES_KEY") is True:
-        aes_key = os.environ.get("AES_KEY")
-        if aes_key is not None:
-            aes_key = aes_key.encode('utf-8')
-            if len(aes_key) == 16:
-                encrypt_support = True
-        if encrypt_support:
-            user_tokens = prepare_user_tokens()
-        else:
-            print("AES_KEY未设置或者无效 无法使用加密保存功能")
     config = dict()
     if "CONFIG" in os.environ:
         try:
             config = dict(json.loads(os.environ.get("CONFIG")))
         except:
-            print("CONFIG格式不正确，请检查Secret配置，请严格按照JSON格式：使用双引号包裹字段和值，逗号不能多也不能少")
-            traceback.print_exc()
-            exit(1)
+            setup_logging(os.environ.get("LOG_DIR", "logs"))
+            logger.error("CONFIG格式不正确，请检查Secret配置，请严格按照JSON格式：使用双引号包裹字段和值，逗号不能多也不能少")
+            logger.error(traceback.format_exc())
+            sys.exit(1)
     elif "USER" in os.environ and "PWD" in os.environ:
         config = {
             "USER": os.environ.get("USER"),
             "PWD": os.environ.get("PWD"),
             "MIN_STEP": os.environ.get("MIN_STEP", "18000"),
             "MAX_STEP": os.environ.get("MAX_STEP", "25000"),
+            "USE_TIME_SCALE": os.environ.get("USE_TIME_SCALE", "True"),
+            "MAX_RETRIES": os.environ.get("MAX_RETRIES", "3"),
+            "RETRY_DELAY": os.environ.get("RETRY_DELAY", "15"),
+            "LOG_DIR": os.environ.get("LOG_DIR", "logs"),
+            "TOKEN_DATA_PATH": os.environ.get("TOKEN_DATA_PATH", "encrypted_tokens.data"),
             "PUSH_PLUS_TOKEN": os.environ.get("PUSH_PLUS_TOKEN", ""),
             "PUSH_PLUS_HOUR": os.environ.get("PUSH_PLUS_HOUR", ""),
             "PUSH_PLUS_MAX": os.environ.get("PUSH_PLUS_MAX", "30"),
@@ -324,8 +394,31 @@ if __name__ == "__main__":
             "USE_CONCURRENT": os.environ.get("USE_CONCURRENT", "False")
         }
     else:
-        print("未配置CONFIG或USER/PWD环境变量，无法执行。请在本地创建.env文件或配置环境变量。")
-        exit(1)
+        setup_logging(os.environ.get("LOG_DIR", "logs"))
+        logger.error("未配置CONFIG或USER/PWD环境变量，无法执行。请在本地创建.env文件或配置环境变量。")
+        sys.exit(1)
+
+    log_dir = config.get("LOG_DIR") if "LOG_DIR" in config else os.environ.get("LOG_DIR", "logs")
+    setup_logging(log_dir)
+
+    token_data_path = (
+        config.get("TOKEN_DATA_PATH")
+        or os.environ.get("TOKEN_DATA_PATH")
+        or "encrypted_tokens.data"
+    ).strip() or "encrypted_tokens.data"
+
+    encrypt_support = False
+    user_tokens = dict()
+    if os.environ.__contains__("AES_KEY") is True:
+        aes_key = os.environ.get("AES_KEY")
+        if aes_key is not None:
+            aes_key = aes_key.encode('utf-8')
+            if len(aes_key) == 16:
+                encrypt_support = True
+        if encrypt_support:
+            user_tokens = prepare_user_tokens(token_data_path)
+        else:
+            logger.warning("AES_KEY未设置或者无效 无法使用加密保存功能")
 
     # region 初始化参数
     # 创建推送配置对象
@@ -343,17 +436,20 @@ if __name__ == "__main__":
     if sleep_seconds is None or sleep_seconds == '':
         sleep_seconds = 5
     sleep_seconds = float(sleep_seconds)
+    max_retries = max(1, get_int_value_default(config, 'MAX_RETRIES', 3))
+    retry_delay_raw = config.get('RETRY_DELAY')
+    retry_delay = float(retry_delay_raw) if retry_delay_raw not in (None, '') else 15.0
     users = config.get('USER')
     passwords = config.get('PWD')
     if users is None or passwords is None:
-        print("未正确配置账号密码，无法执行")
-        exit(1)
+        logger.error("未正确配置账号密码，无法执行")
+        sys.exit(1)
     min_step, max_step = get_min_max_by_time()
     use_concurrent = config.get('USE_CONCURRENT')
     if use_concurrent is not None and use_concurrent == 'True':
         use_concurrent = True
     else:
-        print(f"多账号执行间隔：{sleep_seconds}")
+        logger.info(f"多账号执行间隔：{sleep_seconds}s，重试次数：{max_retries}，步数范围：{min_step}~{max_step}")
         use_concurrent = False
     # endregion
     execute()
